@@ -46,7 +46,7 @@ namespace Overcrowdin
 			await base.InitializeInternal();
 
 			Console.WriteLine("    Loading existing translation builds...");
-			_existingTranslationBuilds = await GetFullList((offset, count) => _client.Translations.ListProjectBuilds(_project.Id, _branchId, count, offset));
+			_existingTranslationBuilds = await GetFullList((offset, count) => _client.Translations.ListProjectBuilds(_project.Id, null, count, offset));
 		}
 		#endregion
 
