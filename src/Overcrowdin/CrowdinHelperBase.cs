@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Abstractions;
 using System.Linq;
@@ -188,10 +189,30 @@ namespace Overcrowdin
 
 		protected async Task<bool> BuildAndDownload(string outputPath, List<string> readyLanguages, bool skipUntranslated, DateTimeOffset buildCutoffTime)
 		{
-			// Check to see if an existing build has already been created for the languages that are ready
+			bool MatchesRequest(TranslationProjectBuild build)
+			{
+				var attributes = build.Attributes;
+				return attributes?.BranchId == _branchId && attributes?.TargetLanguageIds != null &&
+					new HashSet<string>(attributes.TargetLanguageIds).SetEquals(readyLanguages);
+			}
+
 			long? buildId = _existingTranslationBuilds.Find(tb =>
-				tb.FinishedAt > buildCutoffTime && (_branchId == null || tb.Attributes.BranchId == _branchId) &&
-				tb.Attributes.TargetLanguageIds.All(id => readyLanguages.Contains(id)))?.Id;
+				tb.Status == BuildStatus.Finished && tb.FinishedAt > buildCutoffTime && MatchesRequest(tb))?.Id;
+
+			if (buildId == null)
+			{
+				// Crowdin allows only one active build per project, even across branches.
+				var active = _existingTranslationBuilds.Find(tb => IsActive(tb.Status));
+				if (active != null)
+				{
+					var completed = await WaitForBuildToComplete(active.Id);
+					if (completed == null)
+						return false;
+
+					if (MatchesRequest(active) && completed.Status == BuildStatus.Finished)
+						buildId = completed.Id;
+				}
+			}
 
 			if (buildId == null)
 				buildId = await BuildTranslation(readyLanguages, skipUntranslated);
@@ -326,8 +347,11 @@ namespace Overcrowdin
 			};
 
 			ProjectBuild build = await _client.Translations.BuildProjectTranslation(_project.Id, request);
-			if (build.Status == BuildStatus.InProgress)
-				build = await WaitForBuildToComplete(build);
+			if (IsActive(build.Status))
+				build = await WaitForBuildToComplete(build.Id, delayBeforeCheck: true);
+
+			if (build == null)
+				return null;
 
 			if (build.Status == BuildStatus.Failed || build.Status == BuildStatus.Canceled)
 			{
@@ -339,17 +363,22 @@ namespace Overcrowdin
 			return build.Id;
 		}
 
-		private async Task<ProjectBuild> WaitForBuildToComplete(ProjectBuild build)
+		private static bool IsActive(BuildStatus status)
+		{
+			return status == BuildStatus.Created || status == BuildStatus.InProgress;
+		}
+
+		private async Task<ProjectBuild> WaitForBuildToComplete(long buildId, bool delayBeforeCheck = false)
 		{
 			int prevProgressDiv10 = 0;
-			var waitPeriod = 2000;
-			var maxWaitTime = 60 * 60 * 1000; // 1 hour
-			var taskTime = 0;
-			do
+			const int waitPeriod = 2000;
+			var timer = Stopwatch.StartNew();
+			while (timer.Elapsed < TimeSpan.FromHours(1))
 			{
-				await Task.Delay(waitPeriod);
+				if (delayBeforeCheck)
+					await Task.Delay(waitPeriod);
 
-				build = await _client.Translations.CheckProjectBuildStatus(_project.Id, build.Id);
+				var build = await _client.Translations.CheckProjectBuildStatus(_project.Id, buildId);
 
 				int progressDiv10 = build.Progress / 10;
 				if (progressDiv10 != prevProgressDiv10)
@@ -358,12 +387,14 @@ namespace Overcrowdin
 					prevProgressDiv10 = progressDiv10;
 				}
 
-				maxWaitTime += waitPeriod;
-			} while (build.Status == BuildStatus.InProgress && taskTime < maxWaitTime);
-			if (taskTime >= maxWaitTime)
-				build.Status = BuildStatus.Failed;
+				if (!IsActive(build.Status))
+					return build;
 
-			return build;
+				delayBeforeCheck = true;
+			}
+
+			Console.Error.WriteLine($"Timed out waiting for translation build {buildId}.");
+			return null;
 		}
 		#endregion
 	}

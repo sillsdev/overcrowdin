@@ -80,8 +80,9 @@ namespace OvercrowdinTests
 				.Respond("application/json", $"{{'data':[]}}");
 			_mockHttpClient.Expect("https://api.crowdin.com/api/v2/projects/44444/languages/progress?limit=500&offset=0").Respond("application/json",
 				"{'data':[{'data': {'languageId': 'fr', 'translationProgress': 81, 'approvalProgress': 18 } }]}");
-			_mockHttpClient.Expect(HttpMethod.Post, "https://api.crowdin.com/api/v2/projects/44444/translations/builds").Respond("application/json", "{}");
-			_mockHttpClient.Expect("https://api.crowdin.com/api/v2/projects/44444/translations/builds/0/download").Respond("application/json", "{'url':'https://fakeurl.com'}");
+			_mockHttpClient.Expect(HttpMethod.Post, "https://api.crowdin.com/api/v2/projects/44444/translations/builds")
+				.Respond("application/json", "{'id':43,'status':'finished'}");
+			_mockHttpClient.Expect("https://api.crowdin.com/api/v2/projects/44444/translations/builds/43/download").Respond("application/json", "{'url':'https://fakeurl.com'}");
 
 			_mockHttpClient.Expect("https://fakeurl.com").Respond("application/octet-stream", "junk");
 			var result = await DownloadCommand.DownloadFromCrowdin(_mockConfig.Object, new DownloadCommand.Options { Filename = outputFileName }, mockFileSystem.FileSystem, MockApiFactory, new MockHttpClientFactory(_mockHttpClient));
@@ -118,6 +119,58 @@ namespace OvercrowdinTests
 			var result = await DownloadCommand.DownloadFromCrowdin(_mockConfig.Object, new DownloadCommand.Options { Filename = outputFileName }, mockFileSystem.FileSystem, MockApiFactory, new MockHttpClientFactory(_mockHttpClient));
 			Assert.Equal(0, result);
 			_mockHttpClient.VerifyNoOutstandingExpectation();
+		}
+
+		[Theory]
+		[InlineData("some-branch", 1, "fr", "finished", true)]
+		[InlineData(null, null, "fr", "finished", true)]
+		[InlineData("some-branch", 2, "fr", "finished", false, true)]
+		[InlineData(null, 1, "fr", "finished", false)]
+		[InlineData("some-branch", 1, "de", "finished", false)]
+		[InlineData("some-branch", 1, "fr", "failed", false)]
+		[InlineData("some-branch", 1, "fr", "canceled", false)]
+		public async Task DownloadWaitsForActiveBuildBeforeReusingOrStartingAnother(string branch, int? activeBranchId,
+			string language, string finalStatus, bool reuse, bool stillRunning = false)
+		{
+			var projectUrl = $"https://api.crowdin.com/api/v2/projects/{TestProjectId}";
+			var buildsUrl = projectUrl + "/translations/builds";
+			Environment.SetEnvironmentVariable(TestApiKeyEnv, "fakeapikey");
+			_mockConfig.Setup(config => config["api_key_env"]).Returns(TestApiKeyEnv);
+			_mockConfig.Setup(config => config["project_identifier"]).Returns(TestProjectName);
+			_mockConfig.Setup(config => config["base_path"]).Returns(".");
+
+			MockPrepareToDownload(TestProjectId, TestProjectName, branch != null, branch);
+			var attributes = new { branchId = activeBranchId, targetLanguageIds = new[] { language } };
+			var activeBuild = new { id = 42, status = stillRunning ? "created" : "inProgress", attributes };
+			var builds = new { data = new[] { new { data = activeBuild } } };
+			_mockHttpClient.Expect(HttpMethod.Get, buildsUrl).WithExactQueryString("limit=500&offset=0")
+				.Respond("application/json", System.Text.Json.JsonSerializer.Serialize(builds));
+			_mockHttpClient.Expect(HttpMethod.Get, projectUrl + "/languages/progress?limit=500&offset=0")
+				.Respond("application/json", "{'data':[{'data':{'languageId':'fr'}}]}");
+			if (stillRunning)
+			{
+				_mockHttpClient.Expect(HttpMethod.Get, buildsUrl + "/42")
+					.Respond("application/json", "{'id':42,'status':'inProgress'}");
+			}
+			_mockHttpClient.Expect(HttpMethod.Get, buildsUrl + "/42")
+				.Respond("application/json", $"{{'id':42,'status':'{finalStatus}'}}");
+			if (!reuse)
+			{
+				_mockHttpClient.Expect(HttpMethod.Post, buildsUrl)
+					.Respond("application/json", "{'id':43,'status':'finished'}");
+			}
+
+			var downloadId = reuse ? 42 : 43;
+			_mockHttpClient.Expect(HttpMethod.Get, $"{buildsUrl}/{downloadId}/download")
+				.Respond("application/json", "{'url':'https://fakeurl.com'}");
+			_mockHttpClient.Expect("https://fakeurl.com").Respond("application/octet-stream", "junk");
+
+			var options = new DownloadCommand.Options { Filename = "test.zip", Branch = branch };
+			var result = await DownloadCommand.DownloadFromCrowdin(_mockConfig.Object, options,
+				new MockFileSystem(), MockApiFactory, new MockHttpClientFactory(_mockHttpClient));
+
+			_mockHttpClient.VerifyNoOutstandingExpectation();
+			Assert.Equal(0, result);
 		}
 
 		[Fact]
